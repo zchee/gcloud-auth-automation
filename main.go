@@ -1,0 +1,843 @@
+// Command gcloud-login runs `gcloud auth login --update-adc` and clicks the
+// account row and the consent "Allow" button for the user in a dedicated
+// Chrome, over the Chrome DevTools Protocol. Password and 2-Step
+// Verification pages are left to the user.
+//
+// Usage:
+//
+//	gcloud-login run [flags] [-- gcloud args...]
+//	gcloud-login open <url>
+//
+// `run` starts or finds the dedicated Chrome, runs gcloud with BROWSER set to
+// `gcloud-login open %s`, receives the authorization URL from that process
+// over a private unix socket, opens it in a new tab and drives the tab until
+// gcloud exits. `open` is what gcloud's Python runs as the browser; it is not
+// meant to be run by hand.
+//
+// All of the program's own output goes to stderr with the prefix
+// "gcloud-login: "; stdout belongs to gcloud. No URL is printed except as host
+// and path.
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	"github.com/chromedp/cdproto/target"
+
+	"github.com/zchee/gcloud-auth-automation/internal/authurl"
+	"github.com/zchee/gcloud-auth-automation/internal/chrome"
+	"github.com/zchee/gcloud-auth-automation/internal/diag"
+	"github.com/zchee/gcloud-auth-automation/internal/flow"
+	"github.com/zchee/gcloud-auth-automation/internal/handoff"
+	"github.com/zchee/gcloud-auth-automation/internal/proc"
+)
+
+const usageText = `usage:
+  gcloud-login run [flags] [-- gcloud args...]   (default gcloud args: auth login --update-adc)
+  gcloud-login open URL                          (run by gcloud as its browser)
+
+flags of run:
+  --account EMAIL            account to click on the chooser (default: gcloud config get-value account)
+  --user-data-dir DIR        profile directory of the dedicated Chrome (default: $HOME/.local/state/gcloud-login-chrome)
+  --profile-directory NAME   Chrome profile inside DIR, such as "Profile 1" (default: not passed)
+  --port N                   remote debugging port of the dedicated Chrome (default: 9333; 9222 is refused)
+  --chrome PATH              Chrome executable (default: /Applications/Google Chrome.app/Contents/MacOS/Google Chrome)
+  --gcloud PATH              gcloud executable (default: gcloud from PATH)
+  --timeout DURATION         overall time limit (default: 15m)
+  --login-hint               add login_hint=<account> to the authorization URL
+  --keep-chrome              leave a Chrome this run started open`
+
+// Exit codes of the program itself; otherwise it exits with gcloud's code.
+const (
+	exitFail      = 1
+	exitUsage     = 2
+	exitBusy      = 2
+	exitInterrupt = 130
+)
+
+const (
+	handoffTimeout = 5 * time.Second
+	// interruptWait is how long gcloud gets after a SIGINT before the
+	// program sends one itself: the terminal sends Ctrl-C to gcloud as well.
+	interruptWait = 2 * time.Second
+	// interruptGrace is how long gcloud gets after the program's own SIGINT.
+	interruptGrace = 3 * time.Second
+	// gcloudGrace is how long gcloud gets after a SIGTERM.
+	gcloudGrace = 5 * time.Second
+	openerPath  = "/usr/bin/open"
+	// tabUnknownLine is printed when Chrome did not answer the request to
+	// create the tab: the tab may exist, so no other browser is opened.
+	tabUnknownLine = "Chrome did not answer the request to open the login tab; a tab may exist there, so no other browser is opened: finish the login in Chrome, or open the URL gcloud printed"
+)
+
+var defaultGcloudArgs = []string{"auth", "login", "--update-adc"}
+
+func main() {
+	// net/http's transport and chromedp's default logger write through the
+	// standard logger, with text that can quote a URL.
+	log.SetOutput(io.Discard)
+	os.Exit(realMain(os.Args[1:], os.Stderr))
+}
+
+// realMain runs a subcommand and returns the exit code. The program's own
+// lines go to stderr.
+func realMain(args []string, stderr io.Writer) int {
+	p := diag.NewPrinter(stderr)
+	if len(args) == 0 {
+		usage(stderr)
+		return exitUsage
+	}
+	switch args[0] {
+	case "run":
+		return runCmd(args[1:], p, stderr)
+	case "open":
+		return openCmd(args[1:], p)
+	}
+	usage(stderr)
+	return exitUsage
+}
+
+// usage prints the fixed usage text. The flag package's own messages quote
+// the offending argument, so they are discarded and this text is printed
+// instead.
+func usage(w io.Writer) {
+	_, _ = io.WriteString(w, usageText+"\n")
+}
+
+// openCmd hands the URL to the run process. Every failure exits 1 with a
+// fixed line, so that gcloud's Python opens the default browser instead.
+func openCmd(args []string, p *diag.Printer) int {
+	if len(args) != 1 {
+		p.Say("open: expected exactly one URL; the default browser takes over")
+		return exitFail
+	}
+	raw := args[0]
+	if _, err := authurl.Parse(raw); err != nil {
+		p.Say("open: refused the URL: %s; the default browser takes over", err.Error())
+		return exitFail
+	}
+	path := os.Getenv(handoff.EnvSocket)
+	if path == "" {
+		p.Say("open: %s is not set; the default browser takes over", handoff.EnvSocket)
+		return exitFail
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), handoffTimeout)
+	defer cancel()
+	if err := handoff.Send(ctx, path, raw); err != nil {
+		p.Say("open: the hand-off to gcloud-login run failed%s; the default browser takes over", diag.Describe(err))
+		return exitFail
+	}
+	return 0
+}
+
+// runConfig holds the resolved flags of run.
+type runConfig struct {
+	account     string
+	userDataDir string
+	profileDir  string
+	port        int
+	chromeBin   string
+	gcloud      string
+	timeout     time.Duration
+	loginHint   bool
+	keepChrome  bool
+	gcloudArgs  []string
+}
+
+// errUsage reports a command line the flag package refused.
+var errUsage = errors.New("usage")
+
+// parseRun parses the flags of run. It prints nothing.
+func parseRun(args []string) (runConfig, error) {
+	var cfg runConfig
+	home, err := os.UserHomeDir()
+	if err != nil {
+		home = ""
+	}
+	fs := flag.NewFlagSet("run", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	fs.StringVar(&cfg.account, "account", "", "")
+	fs.StringVar(&cfg.userDataDir, "user-data-dir", filepath.Join(home, ".local", "state", "gcloud-login-chrome"), "")
+	fs.StringVar(&cfg.profileDir, "profile-directory", "", "")
+	fs.IntVar(&cfg.port, "port", 9333, "")
+	fs.StringVar(&cfg.chromeBin, "chrome", chrome.DefaultBinary, "")
+	fs.StringVar(&cfg.gcloud, "gcloud", "gcloud", "")
+	fs.DurationVar(&cfg.timeout, "timeout", 15*time.Minute, "")
+	fs.BoolVar(&cfg.loginHint, "login-hint", false, "")
+	fs.BoolVar(&cfg.keepChrome, "keep-chrome", false, "")
+	if err := fs.Parse(args); err != nil {
+		return cfg, errUsage
+	}
+	cfg.gcloudArgs = fs.Args()
+	if len(cfg.gcloudArgs) == 0 {
+		cfg.gcloudArgs = defaultGcloudArgs
+	}
+	if cfg.timeout <= 0 {
+		return cfg, errors.New("--timeout must be positive")
+	}
+	if home == "" && !filepath.IsAbs(cfg.userDataDir) {
+		return cfg, errors.New("cannot find the home directory; pass --user-data-dir")
+	}
+	if cfg.userDataDir, err = filepath.Abs(cfg.userDataDir); err != nil {
+		return cfg, fmt.Errorf("--user-data-dir: %w", err)
+	}
+	return cfg, nil
+}
+
+// run is the state of one `gcloud-login run`.
+type run struct {
+	cfg     runConfig
+	p       *diag.Printer
+	browser *chrome.Browser
+	tabID   target.ID
+	// tabUnknown is true when the tab creation got no answer, so a tab may
+	// exist although tabID is empty.
+	tabUnknown bool
+	tab        *flow.Tab
+	result     flow.Result
+	// tabLost is true when the run was aborted because the tab or the
+	// browser connection was lost.
+	tabLost bool
+	// reached is set once the tab was seen at gcloud's listener or success
+	// page.
+	reached atomic.Bool
+	// openURL opens a URL in the system default browser.
+	openURL func(ctx context.Context, rawURL string) error
+	// attachTab attaches to the tab this run created.
+	attachTab func(ctx, bctx context.Context, id target.ID) (*flow.Tab, error)
+	// closeStarted closes a Chrome this run started when prepare fails after
+	// it; tests replace it to make the close fail.
+	closeStarted func(ctx context.Context, b *chrome.Browser) (bool, error)
+
+	// live is held while the run context is ended and while a process that
+	// must not outlive the run is checked and started; see startIfLive.
+	live sync.Mutex
+	// work counts the goroutines that open, watch and drive the tab.
+	work sync.WaitGroup
+	// driven receives the driver's result, and lost a value when the tab
+	// or the browser connection is lost; each gets at most one.
+	driven chan flow.Result
+	lost   chan struct{}
+}
+
+// newRun returns the state of a run with the production opener, attach and
+// close.
+func newRun(cfg runConfig, p *diag.Printer) *run {
+	closeStarted := func(ctx context.Context, b *chrome.Browser) (bool, error) {
+		graceful, _, err := b.Close(ctx)
+		return graceful, err
+	}
+	r := &run{cfg: cfg, p: p, attachTab: flow.AttachTab, closeStarted: closeStarted, driven: make(chan flow.Result, 1), lost: make(chan struct{}, 1)}
+	r.openURL = r.openDefault
+	return r
+}
+
+// end ends the run context with cancel while it holds live, so that it cannot
+// fall between the check and the start in startIfLive.
+func (r *run) end(cancel context.CancelFunc) {
+	r.live.Lock()
+	defer r.live.Unlock()
+	cancel()
+}
+
+// startIfLive starts cmd unless ctx has ended. The check and the start hold
+// live, the lock under which end cancels the run context, so that nothing is
+// started once that cancellation has happened. The lock orders the start
+// against the cancellation only: a signal that has arrived, or a gcloud that
+// has exited, but whose cancellation has not run yet, does not stop a start.
+func (r *run) startIfLive(ctx context.Context, cmd *exec.Cmd) error {
+	r.live.Lock()
+	defer r.live.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return cmd.Start()
+}
+
+func runCmd(args []string, p *diag.Printer, stderr io.Writer) int {
+	cfg, err := parseRun(args)
+	if err != nil {
+		if errors.Is(err, errUsage) {
+			usage(stderr)
+		} else {
+			p.Say("%s", err.Error())
+		}
+		return exitUsage
+	}
+	if err := chrome.CheckPort(cfg.port); err != nil {
+		p.Say("%s", err.Error())
+		return exitUsage
+	}
+	gcloudPath, err := exec.LookPath(cfg.gcloud)
+	if err != nil {
+		p.Say("cannot find gcloud: %v", err)
+		return exitFail
+	}
+	lock, held, err := lockProfile(cfg.userDataDir)
+	switch {
+	case held:
+		p.Say("another gcloud-login run is using this profile")
+		return exitBusy
+	case errors.Is(err, errLockNotFile):
+		p.Say("%s", err.Error())
+		return exitUsage
+	case err != nil:
+		p.Say("%s", err.Error())
+		return exitFail
+	}
+	defer func() { _ = lock.Close() }()
+
+	// The first signal ends ctx; the run then cleans up instead of dying.
+	// Every later signal is taken and ignored until the cleanup is over, so
+	// that a second Ctrl-C cannot cut it short.
+	sigCh := make(chan os.Signal, 4)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
+	tctx, tcancel := context.WithTimeout(context.Background(), cfg.timeout)
+	defer tcancel()
+	ctx, cancel := context.WithCancel(tctx)
+	defer cancel()
+	r := newRun(cfg, p)
+	var got os.Signal
+	sigSeen := make(chan struct{})
+	sigDone := make(chan struct{})
+	defer close(sigDone)
+	go func() {
+		for first := true; ; first = false {
+			select {
+			case s := <-sigCh:
+				if first {
+					got = s
+					close(sigSeen)
+					r.end(cancel)
+				}
+			case <-sigDone:
+				return
+			}
+		}
+	}()
+	signalled := func() bool {
+		select {
+		case <-sigSeen:
+			return true
+		default:
+			return false
+		}
+	}
+
+	if r.cfg.account == "" {
+		r.cfg.account = configuredAccount(ctx, gcloudPath)
+		switch {
+		case signalled():
+			p.Say("interrupted")
+			return exitInterrupt
+		case ctx.Err() != nil:
+			p.Say("timeout after %s", cfg.timeout)
+			return exitFail
+		}
+	}
+	if err := flow.ValidAccount(r.cfg.account); err != nil {
+		p.Say("the account is empty or not a plain email address; pass --account")
+		return exitUsage
+	}
+	return r.execute(ctx, gcloudPath, signalled, func() os.Signal { return got })
+}
+
+// errLockNotFile reports a profile lock path that holds a symbolic link or
+// anything else that is not a regular file.
+var errLockNotFile = errors.New("the profile lock is a symbolic link or not a regular file; remove it")
+
+// lockProfile takes an exclusive advisory lock on <userDataDir>.lock without
+// waiting, so that one run at a time uses the profile. The lock file lies next
+// to the profile directory, never inside it, where only Chrome's own files
+// belong. The returned file holds the lock until it is closed or the process
+// exits. held is true when another process holds the lock.
+//
+// The lock path is derived from the real path of the directory, or of its
+// parent while the directory does not exist yet, so that every spelling of one
+// directory (through a symbolic link, with a trailing slash or a ".."
+// segment) contends for the same lock. The lock file itself is never followed
+// if it is a symbolic link, and must be a regular file.
+func lockProfile(userDataDir string) (f *os.File, held bool, err error) {
+	dir := filepath.Clean(userDataDir)
+	if err := os.MkdirAll(filepath.Dir(dir), 0o700); err != nil {
+		return nil, false, diag.Wrap("cannot create the directory of the profile lock", err)
+	}
+	canon, err := filepath.EvalSymlinks(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		var parent string
+		if parent, err = filepath.EvalSymlinks(filepath.Dir(dir)); err == nil {
+			canon = filepath.Join(parent, filepath.Base(dir))
+		}
+	}
+	if err != nil {
+		return nil, false, diag.Wrap("cannot resolve the profile directory", err)
+	}
+	// O_NONBLOCK keeps a FIFO planted at the path from blocking the open; the
+	// type check below refuses it.
+	f, err = os.OpenFile(canon+".lock", os.O_RDWR|os.O_CREATE|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0o600)
+	switch {
+	case errors.Is(err, syscall.ELOOP), errors.Is(err, syscall.EISDIR):
+		return nil, false, errLockNotFile
+	case err != nil:
+		return nil, false, diag.Wrap("cannot open the profile lock", err)
+	}
+	if fi, err := f.Stat(); err != nil || !fi.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, false, errLockNotFile
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = f.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			return nil, true, nil
+		}
+		return nil, false, diag.Wrap("cannot lock the profile", err)
+	}
+	return f, false, nil
+}
+
+// configuredAccount returns the trimmed output of
+// `gcloud config get-value account`, or "" when it fails.
+func configuredAccount(ctx context.Context, gcloudPath string) string {
+	cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(cctx, gcloudPath, "config", "get-value", "account").Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// execute prepares Chrome and the hand-off, runs gcloud and drives the tab.
+func (r *run) execute(ctx context.Context, gcloudPath string, signalled func() bool, sig func() os.Signal) int {
+	env, urlCh, closeSrv, ok := r.prepare(ctx)
+	defer closeSrv()
+	if !ok && ctx.Err() != nil {
+		r.summary("not used")
+		if signalled() {
+			return exitInterrupt
+		}
+		r.p.Say("timeout before gcloud started")
+		return exitFail
+	}
+
+	cmd := exec.Command(gcloudPath, r.cfg.gcloudArgs...)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	cmd.Env = env
+	// gcloud stays in this program's process group, the terminal's foreground
+	// group: it reads the terminal, and the terminal sends it Ctrl-C itself.
+	// It is watched for its exit without being reaped, so that its id stays
+	// its own while stopChild may still signal it.
+	gcloud, err := proc.StartChild(cmd)
+	if err != nil {
+		r.p.Say("cannot start gcloud: %v", err)
+		r.summary(r.chromeStep(-1))
+		return exitFail
+	}
+	// wctx ends on a signal, at the overall deadline and when gcloud exits;
+	// the tab work runs on it. It ends in the same goroutine that sees gcloud
+	// exit, right after the exit, so that nothing the run starts later sees
+	// gcloud as still running.
+	wctx, wcancel := context.WithCancel(ctx)
+	defer wcancel()
+	gcloudDone := make(chan struct{})
+	go func() {
+		<-gcloud.Exited()
+		r.end(wcancel)
+		close(gcloudDone)
+	}()
+	// A run that is cut short stops gcloud from here, at once and beside the
+	// tab work, so that no DevTools call in flight delays the signal to
+	// gcloud. This is the only place that signals gcloud.
+	abort := make(chan struct{})
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		select {
+		case <-gcloudDone:
+			return
+		case <-ctx.Done():
+		case <-abort:
+		}
+		s := os.Signal(syscall.SIGTERM)
+		if signalled() {
+			s = sig()
+		}
+		stopChild(gcloud, gcloudDone, s)
+	}()
+
+	lost := false
+wait:
+	for {
+		select {
+		case <-gcloudDone:
+			break wait
+		case <-ctx.Done():
+			break wait
+		case u := <-urlCh:
+			r.work.Go(func() { r.openTab(wctx, u) })
+		case res := <-r.driven:
+			// The driver is done with the tab; gcloud may still be waiting.
+			r.result = res
+		case <-r.lost:
+			lost = true
+			break wait
+		}
+	}
+	if lost {
+		r.tabLost = true
+		r.p.Say("the login tab was closed; login aborted")
+		close(abort)
+	}
+	wcancel()
+	r.work.Wait()
+	select {
+	case res := <-r.driven:
+		r.result = res
+	default:
+	}
+	if !lost {
+		r.noteLateLoss()
+	}
+	if r.tab != nil {
+		r.tab.Detach()
+	}
+	<-stopped
+	// stopChild has returned, so gcloud gets no more signals: it is reaped
+	// here, once, and only here.
+	state := gcloud.Reap()
+	if err := gcloud.Err(); err != nil {
+		// gcloud was killed when its exit could no longer be watched; without
+		// this line the run would end with exit code 1 and no reason.
+		r.p.Say("lost the watch on gcloud's exit, so gcloud was killed%s", diag.Describe(err))
+	}
+
+	code := exitFail
+	switch {
+	case lost:
+	case signalled():
+		r.p.Say("interrupted")
+		code = exitInterrupt
+	case ctx.Err() != nil:
+		r.p.Say("timeout after %s", r.cfg.timeout)
+	default:
+		if code = state.ExitCode(); code < 0 {
+			code = exitFail
+		}
+	}
+	gcloudCode := -1
+	if !lost && !signalled() && ctx.Err() == nil {
+		gcloudCode = code
+	}
+	r.summary(r.chromeStep(gcloudCode))
+	return code
+}
+
+// noteLateLoss reads a loss of the tab that was reported while the wait loop
+// took gcloud's exit or the end of the run instead, so that the summary does
+// not call a closed tab open. It does not change the exit code. It must run
+// after r.work is done, when nothing sends on r.lost any more.
+func (r *run) noteLateLoss() {
+	select {
+	case <-r.lost:
+		r.tabLost = true
+	default:
+	}
+}
+
+// prepare finds or starts Chrome and opens the hand-off socket. It returns the
+// environment for gcloud and the channel of guarded URLs. When anything fails
+// it prints why, leaves no Chrome of its own running and returns the plain
+// environment, so that gcloud logs in through its configured browser; ok is then
+// false.
+func (r *run) prepare(ctx context.Context) (env []string, urls chan *authurl.URL, closeSrv func(), ok bool) {
+	// Without the override gcloud sees the user's own environment, including
+	// any BROWSER the user set.
+	plain := withoutKeys(os.Environ(), handoff.EnvSocket)
+	closeSrv = func() {}
+	fallback := func(reason string) ([]string, chan *authurl.URL, func(), bool) {
+		if ctx.Err() == nil {
+			r.p.Say("%s; gcloud will use its configured browser", reason)
+		}
+		return plain, nil, closeSrv, false
+	}
+
+	self, err := os.Executable()
+	if err == nil {
+		self, err = filepath.EvalSymlinks(self)
+	}
+	if err != nil {
+		return fallback(fmt.Sprintf("cannot find the program path: %v", err))
+	}
+	browserValue, err := chrome.BrowserValue(self)
+	if err != nil {
+		return fallback(err.Error())
+	}
+
+	b, err := chrome.Ensure(ctx, chrome.Config{
+		Binary:           r.cfg.chromeBin,
+		UserDataDir:      r.cfg.userDataDir,
+		ProfileDirectory: r.cfg.profileDir,
+		Port:             r.cfg.port,
+		Logf:             func(format string) { r.p.Say("chromedp: %s", format) },
+	})
+	if err != nil {
+		return fallback("Chrome not used: " + err.Error())
+	}
+	r.browser = b
+	if b.Started() {
+		r.p.Say("started the dedicated Chrome on port %d", r.cfg.port)
+	} else {
+		r.p.Say("using the dedicated Chrome that runs on port %d", r.cfg.port)
+	}
+
+	srv, err := handoff.Listen()
+	if err != nil {
+		r.releaseBrowser()
+		return fallback("cannot open the hand-off socket: " + err.Error())
+	}
+	urls = make(chan *authurl.URL, 1)
+	go func() {
+		_ = srv.Serve(func(raw string) func() {
+			// This guard is the one that counts: the URL came through a
+			// socket, not from the parent's own process.
+			u, err := authurl.Parse(raw)
+			if err != nil {
+				r.p.Say("refused the URL from gcloud: %s; gcloud falls back to the default browser", err.Error())
+				return nil
+			}
+			// Serve runs this only after the acknowledgement was written,
+			// and at most once, so the send never blocks.
+			return func() { urls <- u }
+		})
+	}()
+	closeSrv = func() { _ = srv.Close() }
+	env = append(withoutKeys(plain, "BROWSER"), "BROWSER="+browserValue, handoff.EnvSocket+"="+srv.Path())
+	return env, urls, closeSrv, true
+}
+
+// releaseBrowser undoes the Chrome part of prepare when a later step of prepare
+// fails: a Chrome this run started is closed, a running one is left alone. A
+// failed close is printed, with the cause described as the summary describes
+// it.
+func (r *run) releaseBrowser() {
+	if r.browser == nil {
+		return
+	}
+	if r.browser.Started() {
+		if _, err := r.closeStarted(context.Background(), r.browser); err != nil {
+			r.p.Say("closing the started Chrome failed%s", diag.Describe(err))
+		}
+	} else {
+		r.browser.Release()
+	}
+	r.browser = nil
+}
+
+// openTab opens the guarded URL in a new tab, watches the tab and starts the
+// driver on it; ctx ends on a signal, at the overall deadline and when gcloud
+// exits. Only when Chrome answered that it created no tab, and ctx has not
+// ended, is the URL opened in the system default browser instead. Without an
+// answer a tab may exist, and after ctx ended nothing new is started.
+//
+// From the moment the tab id is known until ctx ends, the tab is watched
+// whether or not the driver gets to it, and its loss is sent on r.lost. The
+// watch and the driver run in r.work.
+func (r *run) openTab(ctx context.Context, u *authurl.URL) {
+	if ctx.Err() != nil {
+		return
+	}
+	if r.cfg.loginHint {
+		u = u.WithLoginHint(r.cfg.account)
+	}
+	r.p.Say("received the login URL (%s)", u.Redacted())
+	bctx := r.browser.Context()
+	id, answered, err := flow.CreateTab(ctx, bctx, u.String())
+	switch {
+	case err == nil:
+	case !answered:
+		r.tabUnknown = true
+		r.p.Say("%s", tabUnknownLine)
+		return
+	case ctx.Err() != nil:
+		r.p.Say("%s", err.Error())
+		return
+	default:
+		r.p.Say("%s; opening the login in the system default browser", err.Error())
+		if err := r.openURL(ctx, u.String()); err != nil && ctx.Err() == nil {
+			r.p.Say("cannot open the system default browser%s; copy the URL gcloud printed", diag.Describe(err))
+		}
+		return
+	}
+	r.tabID = id
+	cfg := flow.Config{
+		ExpectHost:   flow.GoogleHost,
+		RedirectHost: u.RedirectHost(),
+		Account:      r.cfg.account,
+		Say:          r.p.Say,
+		Reached:      &r.reached,
+	}
+	r.work.Go(func() {
+		if flow.Watch(ctx, bctx, id, cfg) {
+			r.lost <- struct{}{}
+		}
+	})
+	tab, err := r.attachTab(ctx, bctx, id)
+	if err != nil {
+		// The tab exists and shows the login; opening the URL elsewhere
+		// would start a second login for the same request.
+		r.p.Say("%s; finish in the Chrome tab", err.Error())
+		if err := flow.ActivateTab(ctx, bctx, id); err != nil {
+			r.p.Say("%s", err.Error())
+		}
+		return
+	}
+	r.tab = tab
+	d, err := flow.NewDriver(cfg, tab)
+	if err != nil {
+		r.p.Say("%s; finish in the Chrome tab", err.Error())
+		return
+	}
+	r.work.Go(func() { r.driven <- d.Run(ctx) })
+}
+
+// openDefault opens rawURL with the operating system's URL opener, which uses
+// the system default browser. The URL is an argument, never printed. The
+// opener is started only while ctx lasts, by startIfLive; once it runs, it is
+// let finish, for up to 10s, even when ctx ends.
+func (r *run) openDefault(ctx context.Context, rawURL string) error {
+	octx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(octx, openerPath, rawURL)
+	if err := r.startIfLive(ctx, cmd); err != nil {
+		return err
+	}
+	return cmd.Wait()
+}
+
+// chromeStep closes what this run opened. gcloudCode is gcloud's exit code,
+// or -1 when gcloud did not finish by itself. It returns the Chrome part of
+// the summary.
+func (r *run) chromeStep(gcloudCode int) string {
+	b := r.browser
+	switch {
+	case b == nil:
+		return "not used"
+	case b.Started() && r.cfg.keepChrome && !b.Ended():
+		b.Release()
+		return "started and kept open"
+	case b.Started():
+		// Also a Chrome that --keep-chrome would keep but that has already
+		// ended, by itself or killed after a lost watch: Close reaps it, and
+		// the summary says how it ended.
+		graceful, termReason, err := b.Close(context.Background())
+		switch {
+		case err != nil:
+			return "started; closing failed" + diag.Describe(err)
+		case !graceful:
+			return "started; killed after it did not close within 10s"
+		case termReason != "":
+			// Chrome quits on SIGTERM as well, but it leaves its Singleton
+			// entries and a socket directory behind, so the summary says so.
+			return "started; sent SIGTERM because Browser.close failed: " + termReason
+		}
+		return "started and closed"
+	}
+	defer b.Release()
+	if r.tabID == "" {
+		if r.tabUnknown {
+			return "already running; a tab may be open"
+		}
+		return "already running; no tab opened"
+	}
+	if r.tabLost {
+		return "already running; the login tab was closed"
+	}
+	if gcloudCode == 0 && r.reached.Load() {
+		if err := b.CloseTab(context.Background(), r.tabID); err != nil {
+			return "already running; " + err.Error()
+		}
+		return "already running; tab closed"
+	}
+	return "already running; tab left open"
+}
+
+// summary prints the one-line summary of the run.
+func (r *run) summary(chromeNote string) {
+	yes := func(b bool) string {
+		if b {
+			return "yes"
+		}
+		return "no"
+	}
+	r.p.Say("account click: %s; allow click: %s; waited for you: %s; handed to you: %s; chrome: %s",
+		yes(r.result.AccountClicked), yes(r.result.AllowClicked), yes(r.result.WaitedForHuman), yes(r.result.HandedOver), chromeNote)
+}
+
+// stopChild ends the gcloud child of a run that was cut short and returns
+// once it exited; done closes at its exit. After SIGINT it first waits 2s,
+// because the terminal normally sent Ctrl-C to gcloud already, then sends
+// SIGINT itself and waits 3s more. Any other signal is sent at once, with 5s
+// to exit. After that the child is killed. Every signal goes through child,
+// which sends nothing once the child has been reaped.
+func stopChild(child *proc.Child, done <-chan struct{}, sig os.Signal) {
+	exited := func(d time.Duration) bool {
+		t := time.NewTimer(d)
+		defer t.Stop()
+		select {
+		case <-done:
+			return true
+		case <-t.C:
+			return false
+		}
+	}
+	select {
+	case <-done:
+		return
+	default:
+	}
+	if sig == syscall.SIGINT {
+		if exited(interruptWait) {
+			return
+		}
+		child.Signal(syscall.SIGINT)
+		if exited(interruptGrace) {
+			return
+		}
+	} else {
+		if s, ok := sig.(syscall.Signal); ok {
+			child.Signal(s)
+		}
+		if exited(gcloudGrace) {
+			return
+		}
+	}
+	child.Signal(syscall.SIGKILL)
+	<-done
+}
+
+// withoutKeys returns env without the variables named in keys.
+func withoutKeys(env []string, keys ...string) []string {
+	out := make([]string, 0, len(env))
+	for _, kv := range env {
+		if k, _, _ := strings.Cut(kv, "="); !slices.Contains(keys, k) {
+			out = append(out, kv)
+		}
+	}
+	return out
+}
